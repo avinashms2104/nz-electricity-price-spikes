@@ -1,0 +1,20 @@
+# Data (too large for GitHub)
+data/raw/
+data/processed/
+
+# Python
+__pycache__/
+.venv/
+*.pyc
+.ipynb_checkpoints/
+
+# Power BI temp files
+*.pbix.bak
+
+# Secrets
+.env
+.databrickscfg
+
+# OS
+Thumbs.db
+desktop.ini

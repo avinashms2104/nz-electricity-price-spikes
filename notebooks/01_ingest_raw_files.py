@@ -2,14 +2,18 @@
 # 01_ingest_raw_files
 # Downloads raw source files from the Electricity Authority (EMI) into the bronze volume.
 # Idempotent: files already in the volume are skipped. Every download is logged.
+# END is dynamic (last full month), so a scheduled run always picks up newly published months.
 
 import os, time, requests
-from datetime import datetime, timezone
+from datetime import datetime, timezone, date
 
 VOLUME = "/Volumes/workspace/bronze/raw_files"
 EMI = "https://www.emi.ea.govt.nz"
 HMD = EMI + "/Environment/Datasets/HydrologicalModellingDataset"
-START, END = (2018, 1), (2026, 10)
+
+_t = date.today()
+START = (2018, 1)
+END = (_t.year, _t.month - 1) if _t.month > 1 else (_t.year - 1, 12)   # last full month
 
 def months(start, end):
     y, m = start
@@ -18,6 +22,9 @@ def months(start, end):
         m += 1
         if m == 13:
             y, m = y + 1, 1
+
+# months that may not be published yet (EMI publishes ~1-2 weeks after month end)
+RECENT = set(list(months(START, END))[-2:])
 
 LAKES = [
     "NI_ARA_Storage_LakeAratiatia", "NI_ARI_Storage_LakeArapuni", "NI_ATI_Storage_LakeAtiamuri",
@@ -30,24 +37,24 @@ LAKES = [
     "SI_TKA_Storage_LakeTekapo", "SI_WAN_Storage_LakeWanaka", "SI_WPU_Storage_LakeWakatipu",
 ]
 
-# Each job: (subfolder, saved file name, [candidate URLs tried in order])
+# Each job: (subfolder, saved file name, [candidate URLs tried in order], month or None)
 jobs = []
 for ym in months(START, END):
     p = f"{EMI}/Wholesale/Datasets/DispatchAndPricing/FinalEnergyPrices/ByMonth/{ym}_FinalEnergyPrices"
-    jobs.append(("emi_prices", f"{ym}_FinalEnergyPrices.csv", [p + ".csv", p + "_incomplete.csv"]))
+    jobs.append(("emi_prices", f"{ym}_FinalEnergyPrices.csv", [p + ".csv", p + "_incomplete.csv"], ym))
     jobs.append(("generation", f"{ym}_Generation_MD.csv",
-                 [f"{EMI}/Wholesale/Datasets/Generation/Generation_MD/{ym}_Generation_MD.csv"]))
+                 [f"{EMI}/Wholesale/Datasets/Generation/Generation_MD/{ym}_Generation_MD.csv"], ym))
 for name in ["FileIndex_Storage"] + LAKES:
     jobs.append(("hydro_storage", f"{name}.csv",
-                 [f"{HMD}/3_StorageAndSpill_20251231/3.1_Storage/{name}.csv"]))
+                 [f"{HMD}/3_StorageAndSpill_20251231/3.1_Storage/{name}.csv"], None))
 infra = f"{HMD}/1_InfrastructureAndHydroConstraintAttributes"
 jobs.append(("hydro_storage", "EnergyStorageCapacity_DerivedForScheme.csv",
-             [f"{infra}/DerivedSeriesForStorageCapacityAndSpecificEnergy/20251231_EnergyStorageCapacity(DerivedForScheme).csv"]))
+             [f"{infra}/DerivedSeriesForStorageCapacityAndSpecificEnergy/20251231_EnergyStorageCapacity(DerivedForScheme).csv"], None))
 jobs.append(("hydro_storage", "InfrastructureAndHydroConstraintAttributes.csv",
-             [f"{infra}/20251231_InfrastructureAndHydroConstraintAttributes.csv"]))
+             [f"{infra}/20251231_InfrastructureAndHydroConstraintAttributes.csv"], None))
 
-log, ok, skipped, failed = [], 0, 0, []
-for sub, fname, urls in jobs:
+log, ok, skipped, pending, failed = [], 0, 0, [], []
+for sub, fname, urls, ym in jobs:
     folder = f"{VOLUME}/{sub}"
     os.makedirs(folder, exist_ok=True)
     path = f"{folder}/{fname}"
@@ -67,10 +74,13 @@ for sub, fname, urls in jobs:
             print("ERROR", fname, e)
         time.sleep(0.5)
     else:
-        failed.append(fname)
+        (pending if ym in RECENT else failed).append(fname)
 
 if log:
     (spark.createDataFrame(log, "dataset string, file_name string, source_url string, bytes long, ingested_at timestamp")
           .write.mode("append").saveAsTable("workspace.bronze.ingest_log"))
 
-print(f"Downloaded: {ok} | Skipped: {skipped} | Failed: {failed}")
+print(f"Range: {START} to {END}")
+print(f"Downloaded: {ok} | Skipped (already have): {skipped} | Not yet published: {pending} | Failed: {failed}")
+if failed:
+    raise RuntimeError(f"Missing older files: {failed}")   # makes the scheduled job fail loudly
